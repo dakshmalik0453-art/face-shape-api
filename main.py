@@ -1,14 +1,14 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import cv2
-import numpy as np
-import mediapipe as mp
-import math
+import os
 import urllib.request
 
-app = FastAPI()
+import cv2
+import mediapipe as mp
+import numpy as np
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
+app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,9 +17,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-mp_face_mesh = mp.solutions.face_mesh
+# API_KEY env var set hai to hi check hoga. Set nahi hai to open rahega (testing ke liye)
+API_KEY = os.environ.get("API_KEY")
 
-# Ek baar load hoga, har request par nahi
+
+def verify(x_api_key: str = Header(None)):
+    if API_KEY and x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+mp_face_mesh = mp.solutions.face_mesh
 face_mesh = mp_face_mesh.FaceMesh(
     static_image_mode=True,
     max_num_faces=1,
@@ -27,30 +34,46 @@ face_mesh = mp_face_mesh.FaceMesh(
     min_detection_confidence=0.5,
 )
 
-MAX_SIDE = 1280  # bahut badi image ko chhota karte hain (speed + consistency)
+MAX_SIDE = 1280
+
+OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365,
+        379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93,
+        234, 127, 162, 21, 54, 103, 67, 109]
+
+FEATURES = ["r", "fh", "jw", "ch"]
+
+PROTOTYPES = {
+    "OVAL":    {"r": 1.45, "fh": 0.82, "jw": 0.72, "ch": 0.42},
+    "ROUND":   {"r": 1.25, "fh": 0.84, "jw": 0.78, "ch": 0.50},
+    "SQUARE":  {"r": 1.28, "fh": 0.86, "jw": 0.88, "ch": 0.58},
+    "OBLONG":  {"r": 1.65, "fh": 0.84, "jw": 0.78, "ch": 0.46},
+    "HEART":   {"r": 1.42, "fh": 0.88, "jw": 0.66, "ch": 0.34},
+    "DIAMOND": {"r": 1.45, "fh": 0.72, "jw": 0.68, "ch": 0.38},
+}
+SIGMAS = {"r": 0.10, "fh": 0.06, "jw": 0.06, "ch": 0.06}
+
+JAW_ANGULAR = 0.84
+JAW_STRUCTURED = 0.74
+
+DESCRIPTIONS = {
+    "OVAL": "Your face length is slightly greater than width with softly curved lines",
+    "ROUND": "Your face width and length are almost equal with soft angles.",
+    "SQUARE": "Your face has strong, sharp jawlines with balanced proportions.",
+    "OBLONG": "Your face is noticeably longer than it is wide.",
+    "HEART": "Forehead is slightly broader, tapering into a delicate chin.",
+    "DIAMOND": "Cheekbones are wide with a tapered forehead and jawline.",
+}
 
 
 class FaceAnalysisRequest(BaseModel):
     image_url: str
 
 
-def to_px(lm, w, h):
-    """Normalized landmark -> pixel coordinates (aspect ratio fix)."""
-    return np.array([lm.x * w, lm.y * h], dtype=np.float64)
-
-
-def dist(a, b):
-    return float(np.linalg.norm(a - b))
-
-
 def load_image(url):
-    req_headers = {"User-Agent": "Mozilla/5.0"}
-    request_obj = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(request_obj, timeout=15) as response:
-        data = np.asarray(bytearray(response.read()), dtype=np.uint8)
-    # IMREAD_COLOR EXIF rotation ko by default apply karta hai
-    image = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    return image
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = np.asarray(bytearray(resp.read()), dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 def resize_if_large(image):
@@ -62,12 +85,94 @@ def resize_if_large(image):
     return image
 
 
+def width_at(poly, y):
+    xs = []
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 <= y < y2) or (y2 <= y < y1):
+            t = (y - y1) / (y2 - y1)
+            xs.append(x1 + t * (x2 - x1))
+    return (max(xs) - min(xs)) if len(xs) >= 2 else 0.0
+
+
+def extract_features(image):
+    image = resize_if_large(image)
+    h, w = image.shape[:2]
+    res = face_mesh.process(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+    if not res.multi_face_landmarks:
+        return None
+
+    lm = res.multi_face_landmarks[0].landmark
+    pts = np.array([[p.x * w, p.y * h, p.z * w] for p in lm])
+
+    # 3D frontalization
+    xa = pts[454] - pts[234]
+    xa /= np.linalg.norm(xa)
+    up = pts[10] - pts[152]
+    ya = up - np.dot(up, xa) * xa
+    ya /= np.linalg.norm(ya)
+    c = (pts[234] + pts[454]) / 2
+    rel = pts - c
+    F = np.stack([rel @ xa, rel @ ya], axis=1)
+    Y = F[:, 1]
+
+    # Hairline estimate (facial thirds)
+    Yc, Yg, Ys = Y[152], Y[9], Y[2]
+    mid = Yg - Ys
+    lower = Ys - Yc
+    if mid <= 0 or lower <= 0:
+        return None
+    upper = 0.5 * (mid + lower)
+    top = max(Yg + upper, Y[10])
+    L = top - Yc
+
+    poly = F[OVAL]
+
+    def W(f):
+        return width_at(poly, Yc + f * L)
+
+    cheek_w = max(W(f) for f in np.arange(0.45, 0.71, 0.025))
+    if cheek_w <= 0:
+        return None
+
+    f10 = (Y[10] - Yc) / L
+    fore_f = min(0.80, f10 - 0.04)
+
+    fore_w = W(fore_f)
+    jaw_w = W(0.25)
+    chin_w = W(0.10)
+
+    nose = pts[1][:2]
+    d1 = np.linalg.norm(nose - pts[234][:2])
+    d2 = np.linalg.norm(nose - pts[454][:2])
+    asym = abs(d1 - d2) / (d1 + d2)
+
+    return {
+        "r": L / cheek_w,
+        "fh": fore_w / cheek_w,
+        "jw": jaw_w / cheek_w,
+        "ch": chin_w / cheek_w,
+        "length_norm": abs(Y[10] - Yc) / max(h, w) * 10,
+        "asym": asym,
+    }
+
+
+def classify(feat):
+    scores = {}
+    for name, proto in PROTOTYPES.items():
+        scores[name] = sum(((feat[k] - proto[k]) / SIGMAS[k]) ** 2 for k in FEATURES)
+    ranked = sorted(scores.items(), key=lambda x: x[1])
+    return ranked[0][0], ranked
+
+
 @app.get("/")
 def root():
     return {"status": "Face Analysis API is running!"}
 
 
-@app.post("/analyze-face")
+@app.post("/analyze-face", dependencies=[Depends(verify)])
 async def analyze_face(req: FaceAnalysisRequest):
     try:
         image = load_image(req.image_url)
@@ -77,103 +182,28 @@ async def analyze_face(req: FaceAnalysisRequest):
     if image is None:
         return {"error": "Invalid image format"}
 
-    image = resize_if_large(image)
-    h, w = image.shape[:2]
-    image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-    results = face_mesh.process(image_rgb)
-
-    if not results.multi_face_landmarks:
+    feat = extract_features(image)
+    if feat is None:
         return {"error": "No face detected"}
 
-    lm = results.multi_face_landmarks[0].landmark
-    P = lambda i: to_px(lm[i], w, h)
+    shape_key, ranked = classify(feat)
 
-    # ---- Key points (pixel space) ----
-    top_forehead = P(10)
-    chin = P(152)
-    left_cheek = P(234)
-    right_cheek = P(454)
-    left_jaw = P(172)      # lower jaw (pehle 58 tha, bahut upar tha)
-    right_jaw = P(397)     # (pehle 288)
-    left_temple = P(103)
-    right_temple = P(332)
-    left_eye = (P(33) + P(133)) / 2    # left eye center
-    right_eye = (P(263) + P(362)) / 2  # right eye center
-
-    # ---- Head tilt (roll) correct karo ----
-    dy = right_eye[1] - left_eye[1]
-    dx = right_eye[0] - left_eye[0]
-    angle = math.atan2(dy, dx)  # radians
-    cos_a, sin_a = math.cos(-angle), math.sin(-angle)
-    center = (left_eye + right_eye) / 2
-
-    def rot(p):
-        v = p - center
-        return np.array([v[0] * cos_a - v[1] * sin_a,
-                         v[0] * sin_a + v[1] * cos_a])
-
-    top_forehead, chin = rot(top_forehead), rot(chin)
-    left_cheek, right_cheek = rot(left_cheek), rot(right_cheek)
-    left_jaw, right_jaw = rot(left_jaw), rot(right_jaw)
-    left_temple, right_temple = rot(left_temple), rot(right_temple)
-
-    # ---- Hairline approx: mesh top (10) se thoda upar extend ----
-    # Landmark 10 asli hairline nahi hai, isliye ~12% extra length
-    raw_length = dist(top_forehead, chin)
-    face_length = raw_length * 1.12
-
-    face_width = dist(left_cheek, right_cheek)       # cheekbone width
-    jaw_width = dist(left_jaw, right_jaw)
-    forehead_width = dist(left_temple, right_temple)
-
-    ratio = face_length / face_width if face_width > 0 else 1.0
-    jaw_to_cheek = jaw_width / face_width if face_width > 0 else 1.0
-    forehead_to_cheek = forehead_width / face_width if face_width > 0 else 1.0
-    forehead_to_jaw = forehead_width / jaw_width if jaw_width > 0 else 1.0
-
-    proportions_str = f"1 : {round(ratio, 1)}"
-
-    # ---- Jawline type (lower jaw points ke hisaab se thresholds) ----
-    if jaw_to_cheek > 0.80:
+    if feat["jw"] > JAW_ANGULAR:
         jawline_type = "ANGULAR"
-    elif jaw_to_cheek > 0.68:
+    elif feat["jw"] > JAW_STRUCTURED:
         jawline_type = "STRUCTURED"
     else:
         jawline_type = "CURVED"
 
-    # Pehle jaisa hi output format (same scale)
-    length_val = f"{round((raw_length / max(h, w)) * 10, 1)}"
-
-    # ---- Shape decision (koi gap nahi, order important hai) ----
-    if ratio > 1.55:
-        shape = "OBLONG SHAPE"
-        desc = "Your face is noticeably longer than it is wide."
-    elif forehead_to_cheek < 0.80 and forehead_to_jaw > 1.0 and jaw_to_cheek < 0.68:
-        # chhota jaw + broad forehead = heart
-        shape = "HEART SHAPE"
-        desc = "Forehead is slightly broader, tapering into a delicate chin."
-    elif forehead_to_cheek < 0.76 and jaw_to_cheek < 0.72:
-        # cheekbones sabse wide, forehead aur jaw dono narrow = diamond
-        shape = "DIAMOND SHAPE"
-        desc = "Cheekbones are wide with a tapered forehead and jawline."
-    elif ratio < 1.30 and jawline_type in ["ANGULAR", "STRUCTURED"]:
-        shape = "SQUARE SHAPE"
-        desc = "Your face has strong, sharp jawlines with balanced proportions."
-    elif ratio < 1.30:
-        shape = "ROUND SHAPE"
-        desc = "Your face width and length are almost equal with soft angles."
-    elif jawline_type in ["ANGULAR", "STRUCTURED"] and ratio < 1.42:
-        shape = "SQUARE SHAPE"
-        desc = "Your face has strong, sharp jawlines with balanced proportions."
-    else:
-        shape = "OVAL SHAPE"
-        desc = "Your face length is slightly greater than width with softly curved lines"
-
     return {
-        "detected_shape": shape,
-        "shape_description": desc,
-        "face_proportions": proportions_str,
+        "detected_shape": f"{shape_key} SHAPE",
+        "shape_description": DESCRIPTIONS[shape_key],
+        "face_proportions": f"1 : {round(feat['r'], 1)}",
         "jawline_type": jawline_type,
-        "face_length": length_val
+        "face_length": f"{round(feat['length_norm'], 1)}",
+        "debug": {
+            **{k: round(float(feat[k]), 3) for k in FEATURES + ["asym"]},
+            "top2": [ranked[0][0], ranked[1][0]],
+            "scores": [round(ranked[0][1], 2), round(ranked[1][1], 2)],
+        },
     }
