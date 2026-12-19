@@ -97,7 +97,7 @@ def extract_features(image):
     lm = res.multi_face_landmarks[0].landmark
     pts = np.array([[p.x * w, p.y * h, p.z * w] for p in lm])
 
-    # 3D frontalization
+    # 3Dfrontalization
     xa = pts[454] - pts[234]
     xa /= np.linalg.norm(xa)
     up = pts[10] - pts[152]
