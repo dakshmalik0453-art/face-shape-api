@@ -33,7 +33,7 @@ OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365,
 FEATURES = ["r", "fh", "jw", "ch"]
 
 PROTOTYPES = {
-    "OVAL":    {"r": 1.45, "fh": 0.82, "jw": 0.72, "ch": 0.42},
+    "OVAL":    {"r": 1.45, "fh": 0.70, "jw": 0.88, "ch": 0.62},
     "ROUND":   {"r": 1.25, "fh": 0.84, "jw": 0.78, "ch": 0.50},
     "SQUARE":  {"r": 1.28, "fh": 0.86, "jw": 0.88, "ch": 0.58},
     "OBLONG":  {"r": 1.65, "fh": 0.84, "jw": 0.78, "ch": 0.46},
@@ -131,8 +131,8 @@ def extract_features(image):
     fore_f = min(0.80, f10 - 0.04)
 
     fore_w = W(fore_f)
-    jaw_w = W(0.25)
-    chin_w = W(0.10)
+    jaw_w = W(0.18)
+    chin_w = W(0.06)
 
     nose = pts[1][:2]
     d1 = np.linalg.norm(nose - pts[234][:2])
