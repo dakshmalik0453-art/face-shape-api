@@ -1,10 +1,9 @@
-import os
 import urllib.request
 
 import cv2
 import mediapipe as mp
 import numpy as np
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -16,15 +15,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# API_KEY env var set hai to hi check hoga. Set nahi hai to open rahega (testing ke liye)
-API_KEY = os.environ.get("API_KEY")
-
-
-def verify(x_api_key: str = Header(None)):
-    if API_KEY and x_api_key != API_KEY:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
 
 mp_face_mesh = mp.solutions.face_mesh
 face_mesh = mp_face_mesh.FaceMesh(
@@ -172,7 +162,7 @@ def root():
     return {"status": "Face Analysis API is running!"}
 
 
-@app.post("/analyze-face", dependencies=[Depends(verify)])
+@app.post("/analyze-face")
 async def analyze_face(req: FaceAnalysisRequest):
     try:
         image = load_image(req.image_url)
